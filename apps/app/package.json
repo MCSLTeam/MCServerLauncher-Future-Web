@@ -13,7 +13,7 @@
     "test": "cargo check --manifest-path src-tauri/Cargo.toml"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "^2.10.0",
+    "@tauri-apps/cli": "^2.13.0",
     "prettier": "^3.9.6"
   }
 }
