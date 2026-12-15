@@ -11,7 +11,10 @@ const require = createRequire(import.meta.url);
 const root = dirname(fileURLToPath(import.meta.url));
 const appRoot = join(root, "..");
 
-const monacoPkg = dirname(require.resolve("monaco-editor/package.json"));
+const directPkg = join(appRoot, "node_modules", "monaco-editor");
+const monacoPkg = existsSync(join(directPkg, "min", "vs"))
+  ? directPkg
+  : dirname(require.resolve("monaco-editor/package.json"));
 const source = join(monacoPkg, "min", "vs");
 const dest = join(appRoot, "public", "monaco", "vs");
 
