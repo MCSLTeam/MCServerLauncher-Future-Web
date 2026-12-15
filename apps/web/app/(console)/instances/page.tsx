@@ -508,6 +508,26 @@ export default function InstancesPage() {
                 </Button>
               </EmptyContent>
             </Empty>
+          ) : filtered.length === 0 ? (
+            <div className="flex flex-col items-center justify-center gap-3 py-16 text-center">
+              <p className="text-base font-medium tracking-tight">
+                {t("shared.nodes.search.empty.title")}
+              </p>
+              <p className="max-w-sm text-sm leading-6 text-muted-foreground">
+                {t("shared.nodes.search.empty.desc")}
+              </p>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setSearch("");
+                  setStatusFilter("all");
+                }}
+              >
+                {t("shared.instance.batch.cancel")}
+              </Button>
+            </div>
           ) : (
             <div className="flex flex-wrap gap-2 pb-4">
               {filtered.map((item) => {
