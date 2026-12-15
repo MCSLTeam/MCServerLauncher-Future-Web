@@ -3,8 +3,12 @@
 import {
   CheckCircle2,
   FileArchive,
+  Globe,
+  MoreHorizontal,
   PlugZap,
   RefreshCw,
+  Search,
+  Shield,
   ShieldCheck,
   Trash2,
   TriangleAlert,
@@ -19,10 +23,20 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { toast } from "sonner";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { Input } from "@/components/ui/input";
 import {
   ConsolePanel,
   ConsolePanelHeader,
@@ -107,6 +121,13 @@ export function ClientExtensionCenter() {
   const [targetFilter, setTargetFilter] = useState<"all" | "local" | "server">(
     "all",
   );
+  const [searchQuery, setSearchQuery] = useState("");
+  const [activeView, setActiveView] = useState<
+    "extensions" | "marketplace" | "trust-roots"
+  >("extensions");
+  const [batchSelectedIds, setBatchSelectedIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
   const [selectedId, setSelectedId] = useState("");
   const [message, setMessage] = useState<ExtensionCenterMessage | null>(null);
   const [installing, setInstalling] = useState(false);
@@ -135,14 +156,50 @@ export function ClientExtensionCenter() {
   );
 
   const visibleEntries = useMemo(() => {
-    if (targetFilter === "all") return entries;
+    const query = searchQuery.trim().toLowerCase();
     return entries.filter((entry) => {
-      const kind = resolveExtensionScopeKind(entry);
-      if (targetFilter === "local")
-        return kind === "client-only" || kind === "both";
-      return kind === "server-only" || kind === "both";
+      if (targetFilter !== "all") {
+        const kind = resolveExtensionScopeKind(entry);
+        if (targetFilter === "local") {
+          if (kind !== "client-only" && kind !== "both") return false;
+        } else if (kind !== "server-only" && kind !== "both") {
+          return false;
+        }
+      }
+
+      if (!query) return true;
+      return (
+        entry.id.toLowerCase().includes(query) ||
+        entry.version.toLowerCase().includes(query) ||
+        entry.commands.some((command) =>
+          command.id.toLowerCase().includes(query),
+        ) ||
+        entry.resources.some((resource) =>
+          resource.path.toLowerCase().includes(query),
+        )
+      );
     });
-  }, [entries, targetFilter]);
+  }, [entries, targetFilter, searchQuery]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("mcslInstall")) {
+      setActiveView("marketplace");
+    }
+  }, []);
+
+  const showStatus = useCallback((next: ExtensionCenterMessage | null) => {
+    setMessage(next);
+    if (!next) return;
+    if (next.kind === "success") {
+      toast.success(next.title, next.details ? { description: next.details } : undefined);
+    } else if (next.kind === "error") {
+      toast.error(next.title, next.details ? { description: next.details } : undefined);
+    } else {
+      toast.info(next.title, next.details ? { description: next.details } : undefined);
+    }
+  }, []);
 
   const selectedEntry = useMemo(
     () =>
@@ -558,14 +615,15 @@ export function ClientExtensionCenter() {
       await manager.restore();
       refreshEntries();
       setSelectedId(installed.entry.id);
+      setActiveView("extensions");
       setPendingInstall(null);
-      setMessage({
+      showStatus({
         kind: "success",
         title: "Extension installed.",
         details: `${installed.entry.id} ${installed.entry.version}`,
       });
     } catch (error) {
-      setMessage({
+      showStatus({
         kind: "error",
         title: "Extension could not be installed.",
         details: error instanceof Error ? error.message : String(error),
@@ -577,64 +635,77 @@ export function ClientExtensionCenter() {
 
   function cancelPendingInstall() {
     setPendingInstall(null);
-    setMessage({
+    showStatus({
       kind: "info",
       title: "Extension installation cancelled.",
     });
   }
 
-  async function uninstallSelected() {
-    if (!selectedEntry) return;
-    const removed = await managerRef.current?.uninstallPersisted(
-      selectedEntry.id,
-    );
+  async function uninstallEntry(target: ClientExtensionCacheEntry | undefined = selectedEntry) {
+    if (!target) return;
+    const removed = await managerRef.current?.uninstallPersisted(target.id);
+    setBatchSelectedIds((current) => {
+      if (!current.has(target.id)) return current;
+      const next = new Set(current);
+      next.delete(target.id);
+      return next;
+    });
     refreshEntries();
-    setMessage({
+    showStatus({
       kind: removed ? "success" : "info",
       title: removed ? "Extension removed." : "Extension was already absent.",
-      details: selectedEntry.id,
+      details: target.id,
     });
   }
 
-  async function deploySelectedDaemonBundle() {
-    if (!selectedEntry) return;
-    const daemonBundle = selectedEntry.deploymentPlan.daemon?.plugin;
-    if (daemonBundle === undefined) return;
+  async function deployDaemonBundle(
+    target: ClientExtensionCacheEntry | undefined = selectedEntry,
+    silent = false,
+  ): Promise<boolean> {
+    if (!target) return false;
+    const daemonBundle = target.deploymentPlan.daemon?.plugin;
+    if (daemonBundle === undefined) return false;
     if (!connectedNodeId) {
-      setMessage({
-        kind: "error",
-        title: "No connected daemon is available for deployment.",
-      });
-      return;
+      if (!silent) {
+        showStatus({
+          kind: "error",
+          title: "No connected daemon is available for deployment.",
+        });
+      }
+      return false;
     }
 
-    const payload = selectedEntry.cachedPayloads?.find(
+    const payload = target.cachedPayloads?.find(
       (candidate) => candidate.path === daemonBundle.path,
     );
     const payloadStore = payloadStoreRef.current;
     if (payload === undefined || payloadStore === null) {
-      setMessage({
-        kind: "error",
-        title: "Daemon bundle bytes are not cached.",
-        details:
-          "Reinstall the .mpx package so the daemon bundle can be deployed.",
-      });
-      return;
+      if (!silent) {
+        showStatus({
+          kind: "error",
+          title: "Daemon bundle bytes are not cached.",
+          details:
+            "Reinstall the .mpx package so the daemon bundle can be deployed.",
+        });
+      }
+      return false;
     }
 
     setInstalling(true);
-    setMessage(null);
+    if (!silent) setMessage(null);
     try {
       const bytes = await payloadStore.readFile(payload.storageRef);
       if (
         bytes === undefined ||
         (await sha256Hex(bytes)) !== daemonBundle.sha256
       ) {
-        setMessage({
-          kind: "error",
-          title: "Cached daemon bundle failed digest verification.",
-        });
-        return;
+        if (!silent) {
+          showStatus({
+            kind: "error",
+            title: "Cached daemon bundle failed digest verification.",
+          });
+        }
+        return false;
       }
 
       const uploadBuffer = new ArrayBuffer(bytes.byteLength);
@@ -642,57 +713,70 @@ export function ClientExtensionCenter() {
       const upload = await daemon.uploadFile(
         connectedNodeId,
         new Blob([uploadBuffer], { type: "application/zip" }),
-        `caches/uploads/extensions/${selectedEntry.id}-${selectedEntry.version}.zip`,
+        `caches/uploads/extensions/${target.id}-${target.version}.zip`,
       );
       if (!upload.ok || !upload.path) {
-        setMessage({
-          kind: "error",
-          title: "Daemon bundle upload failed.",
-          details: upload.message,
-        });
-        return;
+        if (!silent) {
+          showStatus({
+            kind: "error",
+            title: "Daemon bundle upload failed.",
+            details: upload.message,
+          });
+        }
+        return false;
       }
 
       const deployed = await daemon.runWithClient(connectedNodeId, (client) =>
         client.installExtensionDaemonBundle({
-          pluginId: selectedEntry.id,
+          pluginId: target.id,
           sourcePath: upload.path!,
           sha256: daemonBundle.sha256,
         }),
       );
       if (!deployed.ok) {
-        setMessage({
-          kind: "error",
-          title: "Daemon bundle deployment failed.",
-          details: deployed.message,
-        });
-        return;
+        if (!silent) {
+          showStatus({
+            kind: "error",
+            title: "Daemon bundle deployment failed.",
+            details: deployed.message,
+          });
+        }
+        return false;
       }
 
-      setMessage({
-        kind: "success",
-        title: "Daemon bundle deployed.",
-        details: `${deploymentStatus(deployed.data)} Restart the daemon to apply it.`,
-      });
+      if (!silent) {
+        showStatus({
+          kind: "success",
+          title: "Daemon bundle deployed.",
+          details: `${deploymentStatus(deployed.data)} Restart the daemon to apply it.`,
+        });
+      }
       setDaemonDeploymentStatuses((current) => ({
         ...current,
-        [selectedEntry.id]: deploymentStatus(deployed.data),
+        [target.id]: deploymentStatus(deployed.data),
       }));
+      return true;
     } catch (error) {
-      setMessage({
-        kind: "error",
-        title: "Daemon bundle deployment failed.",
-        details: error instanceof Error ? error.message : String(error),
-      });
+      if (!silent) {
+        showStatus({
+          kind: "error",
+          title: "Daemon bundle deployment failed.",
+          details: error instanceof Error ? error.message : String(error),
+        });
+      }
+      return false;
     } finally {
       setInstalling(false);
     }
   }
 
-  async function setSelectedDaemonBundleEnabled(enabled: boolean) {
-    if (!selectedEntry || !selectedEntry.deploymentPlan.daemon?.plugin) return;
+  async function setDaemonBundleEnabled(
+    enabled: boolean,
+    target: ClientExtensionCacheEntry | undefined = selectedEntry,
+  ) {
+    if (!target || !target.deploymentPlan.daemon?.plugin) return;
     if (!connectedNodeId) {
-      setMessage({
+      showStatus({
         kind: "error",
         title: `No connected daemon is available for ${enabled ? "enable" : "disable"}.`,
       });
@@ -704,11 +788,11 @@ export function ClientExtensionCenter() {
     try {
       const changed = await daemon.runWithClient(connectedNodeId, (client) =>
         enabled
-          ? client.enableExtensionDaemonBundle(selectedEntry.id)
-          : client.disableExtensionDaemonBundle(selectedEntry.id),
+          ? client.enableExtensionDaemonBundle(target.id)
+          : client.disableExtensionDaemonBundle(target.id),
       );
       if (!changed.ok) {
-        setMessage({
+        showStatus({
           kind: "error",
           title: `Daemon bundle ${enabled ? "enable" : "disable"} failed.`,
           details: changed.message,
@@ -717,17 +801,17 @@ export function ClientExtensionCenter() {
       }
 
       const status = deploymentStatus(changed.data);
-      setMessage({
+      showStatus({
         kind: "success",
         title: `Daemon bundle ${enabled ? "enabled" : "disabled"}.`,
         details: `${status} Restart the daemon to apply it.`,
       });
       setDaemonDeploymentStatuses((current) => ({
         ...current,
-        [selectedEntry.id]: status,
+        [target.id]: status,
       }));
     } catch (error) {
-      setMessage({
+      showStatus({
         kind: "error",
         title: `Daemon bundle ${enabled ? "enable" : "disable"} failed.`,
         details: error instanceof Error ? error.message : String(error),
@@ -737,10 +821,12 @@ export function ClientExtensionCenter() {
     }
   }
 
-  async function removeSelectedDaemonBundle() {
-    if (!selectedEntry || !selectedEntry.deploymentPlan.daemon?.plugin) return;
+  async function removeDaemonBundle(
+    target: ClientExtensionCacheEntry | undefined = selectedEntry,
+  ) {
+    if (!target || !target.deploymentPlan.daemon?.plugin) return;
     if (!connectedNodeId) {
-      setMessage({
+      showStatus({
         kind: "error",
         title: "No connected daemon is available for removal.",
       });
@@ -751,10 +837,10 @@ export function ClientExtensionCenter() {
     setMessage(null);
     try {
       const removed = await daemon.runWithClient(connectedNodeId, (client) =>
-        client.removeExtensionDaemonBundle(selectedEntry.id),
+        client.removeExtensionDaemonBundle(target.id),
       );
       if (!removed.ok) {
-        setMessage({
+        showStatus({
           kind: "error",
           title: "Daemon bundle removal failed.",
           details: removed.message,
@@ -762,17 +848,17 @@ export function ClientExtensionCenter() {
         return;
       }
 
-      setMessage({
+      showStatus({
         kind: "success",
         title: "Daemon bundle removed.",
         details: `${deploymentStatus(removed.data)} Restart the daemon to apply it.`,
       });
       setDaemonDeploymentStatuses((current) => ({
         ...current,
-        [selectedEntry.id]: deploymentStatus(removed.data),
+        [target.id]: deploymentStatus(removed.data),
       }));
     } catch (error) {
-      setMessage({
+      showStatus({
         kind: "error",
         title: "Daemon bundle removal failed.",
         details: error instanceof Error ? error.message : String(error),
@@ -782,10 +868,12 @@ export function ClientExtensionCenter() {
     }
   }
 
-  async function requestDaemonRestart() {
-    if (!selectedEntry || !selectedEntry.deploymentPlan.daemon?.plugin) return;
+  async function requestDaemonRestartFor(
+    target: ClientExtensionCacheEntry | undefined = selectedEntry,
+  ) {
+    if (!target || !target.deploymentPlan.daemon?.plugin) return;
     if (!connectedNodeId) {
-      setMessage({
+      showStatus({
         kind: "error",
         title: "No connected daemon is available for restart request.",
       });
@@ -796,10 +884,10 @@ export function ClientExtensionCenter() {
     setMessage(null);
     try {
       const requested = await daemon.runWithClient(connectedNodeId, (client) =>
-        client.requestDaemonShutdown(`extension:${selectedEntry.id}`),
+        client.requestDaemonShutdown(`extension:${target.id}`),
       );
       if (!requested.ok) {
-        setMessage({
+        showStatus({
           kind: "error",
           title: "Daemon restart request failed.",
           details: requested.message,
@@ -807,7 +895,7 @@ export function ClientExtensionCenter() {
         return;
       }
 
-      setMessage({
+      showStatus({
         kind: "success",
         title: "Daemon shutdown requested.",
         details:
@@ -817,11 +905,11 @@ export function ClientExtensionCenter() {
       });
       setRestartWatch({
         nodeId: connectedNodeId,
-        extensionId: selectedEntry.id,
+        extensionId: target.id,
         sawDisconnect: false,
       });
     } catch (error) {
-      setMessage({
+      showStatus({
         kind: "error",
         title: "Daemon restart request failed.",
         details: error instanceof Error ? error.message : String(error),
@@ -829,6 +917,63 @@ export function ClientExtensionCenter() {
     } finally {
       setInstalling(false);
     }
+  }
+
+  function toggleBatchSelect(id: string) {
+    setBatchSelectedIds((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  function selectAllBatch() {
+    setBatchSelectedIds(new Set(visibleEntries.map((entry) => entry.id)));
+  }
+
+  function clearBatchSelection() {
+    setBatchSelectedIds(new Set());
+  }
+
+  async function batchDeployDaemon() {
+    const targets = visibleEntries.filter(
+      (entry) =>
+        batchSelectedIds.has(entry.id) &&
+        entry.deploymentPlan.daemon?.plugin !== undefined,
+    );
+    if (targets.length === 0) return;
+    let success = 0;
+    let fail = 0;
+    for (const target of targets) {
+      if (await deployDaemonBundle(target, true)) success += 1;
+      else fail += 1;
+    }
+    clearBatchSelection();
+    showStatus({
+      kind: fail === 0 ? "success" : "info",
+      title: `Batch deploy finished: ${success} succeeded, ${fail} failed.`,
+    });
+  }
+
+  async function batchRemoveEntries() {
+    const targets = visibleEntries.filter((entry) =>
+      batchSelectedIds.has(entry.id),
+    );
+    if (targets.length === 0) return;
+    let success = 0;
+    let fail = 0;
+    for (const target of targets) {
+      const removed = await managerRef.current?.uninstallPersisted(target.id);
+      if (removed) success += 1;
+      else fail += 1;
+    }
+    clearBatchSelection();
+    refreshEntries();
+    showStatus({
+      kind: fail === 0 ? "success" : "info",
+      title: `Batch remove finished: ${success} succeeded, ${fail} failed.`,
+    });
   }
 
   async function handleUiEvent(
@@ -889,7 +1034,7 @@ export function ClientExtensionCenter() {
             title="扩展 / 插件"
             description="安装、恢复和管理本机已校验的 .mpx 扩展包。"
             action={
-              <div className="flex gap-2">
+              <div className="flex flex-wrap gap-1.5">
                 <Button
                   type="button"
                   size="icon-sm"
@@ -898,6 +1043,32 @@ export function ClientExtensionCenter() {
                   onClick={refreshEntries}
                 >
                   <RefreshCw className="size-4" />
+                </Button>
+                <Button
+                  type="button"
+                  size="icon-sm"
+                  variant={activeView === "marketplace" ? "default" : "outline"}
+                  title="Marketplace"
+                  onClick={() =>
+                    setActiveView((current) =>
+                      current === "marketplace" ? "extensions" : "marketplace",
+                    )
+                  }
+                >
+                  <Globe className="size-4" />
+                </Button>
+                <Button
+                  type="button"
+                  size="icon-sm"
+                  variant={activeView === "trust-roots" ? "default" : "outline"}
+                  title="Trust Roots"
+                  onClick={() =>
+                    setActiveView((current) =>
+                      current === "trust-roots" ? "extensions" : "trust-roots",
+                    )
+                  }
+                >
+                  <Shield className="size-4" />
                 </Button>
                 <Button
                   type="button"
@@ -921,7 +1092,16 @@ export function ClientExtensionCenter() {
               if (file) void installPackage(file);
             }}
           />
-          <div className="mt-3 grid grid-cols-3 gap-1 rounded-lg bg-muted/60 p-1">
+          <div className="relative mt-3">
+            <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              value={searchQuery}
+              onChange={(event) => setSearchQuery(event.target.value)}
+              placeholder="Search extensions..."
+              className="h-8 pl-8 text-xs"
+            />
+          </div>
+          <div className="mt-2 grid grid-cols-3 gap-1 rounded-lg bg-muted/60 p-1">
             {(
               [
                 ["all", "全部"],
@@ -946,47 +1126,177 @@ export function ClientExtensionCenter() {
           </div>
         </div>
 
+        {batchSelectedIds.size > 0 ? (
+          <div className="mx-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary/30 bg-primary/10 px-3 py-2 text-xs">
+            <span className="font-medium text-foreground">
+              {batchSelectedIds.size} selected
+            </span>
+            <div className="flex flex-wrap items-center gap-1">
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                className="h-7 px-2 text-xs"
+                onClick={selectAllBatch}
+              >
+                Select all
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                className="h-7 px-2 text-xs"
+                disabled={installing || !connectedNodeId}
+                onClick={() => void batchDeployDaemon()}
+              >
+                Deploy
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                className="h-7 px-2 text-xs text-destructive"
+                disabled={installing}
+                onClick={() => void batchRemoveEntries()}
+              >
+                Remove
+              </Button>
+              <Button
+                type="button"
+                size="icon-sm"
+                variant="ghost"
+                className="size-7"
+                title="Cancel selection"
+                onClick={clearBatchSelection}
+              >
+                <X className="size-3.5" />
+              </Button>
+            </div>
+          </div>
+        ) : null}
+
         <div className="mcsl-scrollbar min-h-0 flex-1 space-y-2 overflow-y-auto p-3">
           {visibleEntries.map((entry) => {
             const kind = resolveExtensionScopeKind(entry);
+            const hasDaemon = entry.deploymentPlan.daemon?.plugin !== undefined;
+            const isChecked = batchSelectedIds.has(entry.id);
             return (
-              <button
+              <div
                 key={entry.id}
-                type="button"
                 className={cn(
-                  "flex w-full min-w-0 flex-col gap-2 rounded-xl border p-3 text-left transition-colors",
-                  selectedEntry?.id === entry.id
+                  "flex w-full min-w-0 items-start gap-2 rounded-xl border p-3 transition-colors",
+                  activeView === "extensions" && selectedEntry?.id === entry.id
                     ? "border-primary/50 bg-primary/5"
                     : "hover:bg-muted/50",
                 )}
-                onClick={() => setSelectedId(entry.id)}
               >
-                <span className="flex items-center justify-between gap-2">
-                  <span className="truncate text-sm font-medium">
-                    {entry.id}
+                <Checkbox
+                  checked={isChecked}
+                  onCheckedChange={() => toggleBatchSelect(entry.id)}
+                  aria-label={`Select ${entry.id}`}
+                  className="mt-0.5 shrink-0"
+                />
+                <button
+                  type="button"
+                  className="flex min-w-0 flex-1 flex-col gap-2 text-left"
+                  onClick={() => {
+                    setSelectedId(entry.id);
+                    setActiveView("extensions");
+                  }}
+                >
+                  <span className="flex items-center justify-between gap-2">
+                    <span className="truncate text-sm font-medium">
+                      {entry.id}
+                    </span>
+                    <Badge
+                      variant={
+                        kind === "both"
+                          ? "success"
+                          : kind === "server-only"
+                            ? "warning"
+                            : "secondary"
+                      }
+                    >
+                      {ExtensionScopeKindLabel(kind)}
+                    </Badge>
                   </span>
-                  <Badge
-                    variant={
-                      kind === "both"
-                        ? "success"
-                        : kind === "server-only"
-                          ? "warning"
-                          : "secondary"
-                    }
-                  >
-                    {ExtensionScopeKindLabel(kind)}
-                  </Badge>
-                </span>
-                <span className="flex flex-wrap gap-1 text-xs text-muted-foreground">
-                  <Badge variant="outline">v{entry.version}</Badge>
-                  <Badge variant="outline">
-                    {entry.commands.length} command(s)
-                  </Badge>
-                  <Badge variant="outline">
-                    {entry.resources.length} resource(s)
-                  </Badge>
-                </span>
-              </button>
+                  <span className="flex flex-wrap gap-1 text-xs text-muted-foreground">
+                    <Badge variant="outline">v{entry.version}</Badge>
+                    <Badge variant="outline">
+                      {entry.commands.length} command(s)
+                    </Badge>
+                    <Badge variant="outline">
+                      {entry.resources.length} resource(s)
+                    </Badge>
+                  </span>
+                </button>
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <Button
+                      type="button"
+                      size="icon-sm"
+                      variant="ghost"
+                      className="size-7 shrink-0"
+                      title="More actions"
+                    >
+                      <MoreHorizontal className="size-4" />
+                    </Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end">
+                    {hasDaemon ? (
+                      <>
+                        <DropdownMenuItem
+                          disabled={installing || !connectedNodeId}
+                          onSelect={() => void deployDaemonBundle(entry)}
+                        >
+                          <Upload className="size-4" />
+                          Deploy daemon
+                        </DropdownMenuItem>
+                        <DropdownMenuItem
+                          disabled={installing || !connectedNodeId}
+                          onSelect={() =>
+                            void setDaemonBundleEnabled(true, entry)
+                          }
+                        >
+                          <CheckCircle2 className="size-4" />
+                          Enable daemon
+                        </DropdownMenuItem>
+                        <DropdownMenuItem
+                          disabled={installing || !connectedNodeId}
+                          onSelect={() =>
+                            void setDaemonBundleEnabled(false, entry)
+                          }
+                        >
+                          <TriangleAlert className="size-4" />
+                          Disable daemon
+                        </DropdownMenuItem>
+                        <DropdownMenuItem
+                          disabled={installing || !connectedNodeId}
+                          onSelect={() => void requestDaemonRestartFor(entry)}
+                        >
+                          <RefreshCw className="size-4" />
+                          Request restart
+                        </DropdownMenuItem>
+                        <DropdownMenuItem
+                          disabled={installing || !connectedNodeId}
+                          onSelect={() => void removeDaemonBundle(entry)}
+                        >
+                          <Trash2 className="size-4" />
+                          Remove daemon
+                        </DropdownMenuItem>
+                        <DropdownMenuSeparator />
+                      </>
+                    ) : null}
+                    <DropdownMenuItem
+                      variant="destructive"
+                      onSelect={() => void uninstallEntry(entry)}
+                    >
+                      <Trash2 className="size-4" />
+                      Remove client
+                    </DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              </div>
             );
           })}
           {entries.length === 0 ? (
@@ -1004,13 +1314,6 @@ export function ClientExtensionCenter() {
       </ConsolePanel>
 
       <div className="min-w-0 space-y-4">
-        <MarketplacePanel
-          installed={entries}
-          onInstall={installFromMarketplace}
-          onUpdateInstalled={refreshEntries}
-        />
-        <TrustRootsPanel />
-
         {message ? (
           <Alert variant={message.kind === "error" ? "destructive" : "default"}>
             {message.kind === "success" ? (
@@ -1032,7 +1335,15 @@ export function ClientExtensionCenter() {
           />
         ) : null}
 
-        {selectedEntry ? (
+        {activeView === "marketplace" ? (
+          <MarketplacePanel
+            installed={entries}
+            onInstall={installFromMarketplace}
+            onUpdateInstalled={refreshEntries}
+          />
+        ) : activeView === "trust-roots" ? (
+          <TrustRootsPanel />
+        ) : selectedEntry ? (
           <>
             <ConsolePanel>
               <div className="mb-3 flex flex-wrap items-center gap-2">
@@ -1067,7 +1378,7 @@ export function ClientExtensionCenter() {
                           type="button"
                           variant="outline"
                           disabled={installing || !connectedNodeId}
-                          onClick={() => void deploySelectedDaemonBundle()}
+                          onClick={() => void deployDaemonBundle(selectedEntry)}
                         >
                           <Upload className="size-4" />
                           Deploy daemon
@@ -1077,7 +1388,7 @@ export function ClientExtensionCenter() {
                           variant="outline"
                           disabled={installing || !connectedNodeId}
                           onClick={() =>
-                            void setSelectedDaemonBundleEnabled(true)
+                            void setDaemonBundleEnabled(true, selectedEntry)
                           }
                         >
                           <CheckCircle2 className="size-4" />
@@ -1088,7 +1399,7 @@ export function ClientExtensionCenter() {
                           variant="outline"
                           disabled={installing || !connectedNodeId}
                           onClick={() =>
-                            void setSelectedDaemonBundleEnabled(false)
+                            void setDaemonBundleEnabled(false, selectedEntry)
                           }
                         >
                           <TriangleAlert className="size-4" />
@@ -1098,7 +1409,9 @@ export function ClientExtensionCenter() {
                           type="button"
                           variant="outline"
                           disabled={installing || !connectedNodeId}
-                          onClick={() => void requestDaemonRestart()}
+                          onClick={() =>
+                            void requestDaemonRestartFor(selectedEntry)
+                          }
                         >
                           <RefreshCw className="size-4" />
                           Request restart
@@ -1107,7 +1420,7 @@ export function ClientExtensionCenter() {
                           type="button"
                           variant="outline"
                           disabled={installing || !connectedNodeId}
-                          onClick={() => void removeSelectedDaemonBundle()}
+                          onClick={() => void removeDaemonBundle(selectedEntry)}
                         >
                           <Trash2 className="size-4" />
                           Remove daemon
@@ -1117,7 +1430,7 @@ export function ClientExtensionCenter() {
                     <Button
                       type="button"
                       variant="outline"
-                      onClick={() => void uninstallSelected()}
+                      onClick={() => void uninstallEntry(selectedEntry)}
                     >
                       <Trash2 className="size-4" />
                       Remove client
