@@ -9,6 +9,6 @@
   "devDependencies": {
     "@eslint/js": "^10.0.1",
     "globals": "^17.15.0",
-    "typescript-eslint": "^8.75.0"
+    "typescript-eslint": "^8.76.0"
   }
 }
